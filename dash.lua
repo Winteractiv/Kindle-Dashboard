@@ -4,6 +4,9 @@ require("setupkoenv")
 local json = require("rapidjson")
 
 local FBINK = "/mnt/us/koreader/fbink"
+local ROTATE = "0" -- landscape; change to "2" if it is upside down
+local FB_ROTATE = "/sys/class/graphics/fb0/rotate"
+local STRIDE -- bytes per screen row, read after rotating
 local STOP = "623S" -- 110 St, downtown
 local BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/"
 local TRAINS = BASE .. "nyct%2Fgtfs"
@@ -164,12 +167,12 @@ local function icon_for(code)
   return "cloud"
 end
 
--- Copy the icon's pixels into screen memory (600 px wide, 608 per row)
+-- Copy the icon's pixels into screen memory in landscape
 local function draw_icon(name, x, y)
   local pixels = unbase64(ICONS[name])
   local fb = assert(io.open("/dev/fb0", "r+b"))
   for row = 0, 39 do
-    fb:seek("set", (y + row) * 608 + x)
+    fb:seek("set", (y + row) * STRIDE + x)
     fb:write(pixels:sub(row * 40 + 1, row * 40 + 40))
   end
   fb:close()
@@ -214,88 +217,117 @@ local ok_wx, wx = pcall(json.decode, weather or "")
 if not (ok_wx and type(wx) == "table" and wx.current and wx.hourly) then wx = nil end
 local temp = wx and wx.current.temperature_2m
 
-os.execute(FBINK .. " -q -b -c")
-local DEG = "\194\176"
-local bold = { bold = true }
+local function read(path)
+  local f = assert(io.open(path, "r"))
+  local value = f:read("*l")
+  f:close()
+  return value
+end
 
-draw((os.date("%I:%M %p", now):gsub("^0", "")), 108, 0, bold)
-draw(os.date("%A, %B %d", now), 34, 112)
-draw(temp and string.format("%.0f%sF", temp, DEG) or "--", 54, 148, bold)
+local function rotate(value)
+  local f = assert(io.open(FB_ROTATE, "w"))
+  f:write(value)
+  f:close()
+end
 
-local ok_a, warnings = pcall(function()
-  local names, seen = {}, {}
-  for _, f in ipairs(json.decode(wx_text).features) do
-    local event = f.properties.event
-    if not seen[event] then
-      seen[event] = true
-      names[#names + 1] = event
+local function render()
+  os.execute(FBINK .. " -q -b -c")
+  local DEG = "\194\176"
+
+  -- Left side: time and weather
+  draw((os.date("%I:%M %p", now):gsub("^0", "")), 96, 0, { right = 400, bold = true })
+  draw(os.date("%A, %B %d", now), 32, 108, { right = 400 })
+  draw(temp and string.format("%.0f%sF", temp, DEG) or "--", 56, 150, { right = 400, bold = true })
+
+  local ok_a, warnings = pcall(function()
+    local names, seen = {}, {}
+    for _, f in ipairs(json.decode(wx_text).features) do
+      local event = f.properties.event
+      if not seen[event] then
+        seen[event] = true
+        names[#names + 1] = event
+      end
+    end
+    return names
+  end)
+  if not ok_a then
+    draw("Weather alerts unavailable", 22, 230, { right = 400 })
+  elseif #warnings > 0 then
+    local lines = wrap("ALERT: " .. table.concat(warnings, ", "), 34)
+    if #lines > 3 then lines[3] = lines[3] .. " ..." end
+    for i = 1, math.min(3, #lines) do
+      draw(lines[i], 22, 200 + i * 26, { right = 400, bold = true })
     end
   end
-  return names
-end)
-if not ok_a then
-  draw("Weather alerts unavailable", 24, 212)
-elseif #warnings > 0 then
-  local lines = wrap("ALERT: " .. table.concat(warnings, ", "), 44)
-  if #lines > 2 then lines[2] = lines[2] .. " ..." end
-  for i = 1, math.min(2, #lines) do
-    draw(lines[i], 24, 186 + i * 26, bold)
-  end
-end
 
-if wx then
-  local h, first = wx.hourly, 1
-  while h.time[first] and h.time[first] <= now do first = first + 1 end
-  for col = 0, 3 do
-    local i, x = first + col, col * 150
-    if h.time[i] then
-      local box = { from = x, right = 450 - x }
-      draw((os.date("%I %p", h.time[i]):gsub("^0", "")), 28, 275, box)
-      draw(string.format("%.0f%s", tonumber(h.temperature_2m[i]) or 0, DEG), 36, 306,
-        { from = x, right = 450 - x, bold = true })
-      draw_icon(icon_for(tonumber(h.weather_code[i])), x + 28, 350)
-      draw(string.format("%d%%", tonumber(h.precipitation_probability[i]) or 0), 28, 354,
-        { left = x + 76 })
+  if wx then
+    local h, first = wx.hourly, 1
+    while h.time[first] and h.time[first] <= now do first = first + 1 end
+    for col = 0, 3 do
+      local i, x = first + col, 8 + col * 96
+      if h.time[i] then
+        local box = { from = x, right = 800 - x - 96 }
+        draw((os.date("%I %p", h.time[i]):gsub("^0", "")), 28, 340, box)
+        draw(string.format("%.0f%s", tonumber(h.temperature_2m[i]) or 0, DEG), 36, 376,
+          { from = x, right = 800 - x - 96, bold = true })
+        draw_icon(icon_for(tonumber(h.weather_code[i])), x + 28, 428)
+        draw(string.format("%d%%", tonumber(h.precipitation_probability[i]) or 0), 28, 480, box)
+      end
+    end
+  else
+    draw("Forecast unavailable", 28, 360, { right = 400 })
+  end
+
+  -- Right side: trains
+  draw("Downtown - 110 St", 34, 14, { left = 420, bold = true })
+  local ok, times = pcall(arrivals, feed or "", now)
+  if not feed or not ok then
+    draw("Train times unavailable", 28, 64, { left = 420 })
+    if not ok then print(times) end
+  elseif #times == 0 then
+    draw("No trains listed", 28, 64, { left = 420 })
+  else
+    for i = 1, math.min(4, #times) do
+      local y = 20 + i * 44
+      local mins = math.max(0, math.floor((times[i].t - now) / 60))
+      local clock = os.date("%I:%M", times[i].t):gsub("^0", "")
+      draw(times[i].route, 36, y, { left = 420, bold = true })
+      draw(clock, 36, y, { left = 490 })
+      draw(mins .. " min", 36, y, { left = 630 })
     end
   end
-else
-  draw("Forecast unavailable", 28, 300)
-end
 
-draw("Downtown - 110 St", 36, 405, { left = 30, bold = true })
-local ok, times = pcall(arrivals, feed or "", now)
-if not feed or not ok then
-  draw("Train times unavailable", 28, 450, { left = 30 })
-  if not ok then print(times) end
-elseif #times == 0 then
-  draw("No trains listed", 28, 450, { left = 30 })
-else
-  for i = 1, math.min(4, #times) do
-    local y = 408 + i * 42
-    local mins = math.max(0, math.floor((times[i].t - now) / 60))
-    local clock = os.date("%I:%M", times[i].t):gsub("^0", "")
-    draw(times[i].route, 36, y, { left = 30, bold = true })
-    draw(clock, 36, y, { left = 100 })
-    draw(mins .. " min", 36, y, { left = 240 })
+  draw("6 train alerts", 30, 260, { left = 420, bold = true })
+  local ok2, alerts = pcall(six_alerts, alert_text, now)
+  local lines = {}
+  if not ok2 then
+    lines = { "Alerts unavailable" }
+    print(alerts)
+  elseif #alerts == 0 then
+    lines = { "None active" }
+  else
+    for _, alert in ipairs(alerts) do
+      for _, line in ipairs(wrap(alert, 34)) do lines[#lines + 1] = line end
+    end
   end
-end
-
-draw("6 train alerts", 32, 624, { left = 30, bold = true })
-local ok2, alerts = pcall(six_alerts, alert_text, now)
-local lines = {}
-if not ok2 then
-  lines = { "Alerts unavailable" }
-  print(alerts)
-elseif #alerts == 0 then
-  lines = { "None active" }
-else
-  for _, alert in ipairs(alerts) do
-    for _, line in ipairs(wrap(alert, 44)) do lines[#lines + 1] = line end
+  if #lines > 11 then lines[11] = lines[11] .. " ..." end
+  for i = 1, math.min(11, #lines) do
+    draw(lines[i], 22, 278 + i * 26, { left = 420 })
   end
-end
-if #lines > 5 then lines[5] = lines[5] .. " ..." end
-for i = 1, math.min(5, #lines) do
-  draw(lines[i], 24, 638 + i * 26, { left = 30 })
+
+  os.execute(FBINK .. (arg[1] == "flash" and " -q -f -s" or " -q -s"))
 end
 
-os.execute(FBINK .. (arg[1] == "flash" and " -q -f -s" or " -q -s"))
+-- Turn the screen sideways, draw, then put it back for KOReader
+local original = read(FB_ROTATE)
+rotate(ROTATE)
+STRIDE = tonumber(read("/sys/class/graphics/fb0/stride"))
+local done, err
+if STRIDE >= 800 then
+  done, err = pcall(render)
+  os.execute("sleep 2") -- let the refresh finish
+else
+  err = "screen did not rotate to landscape"
+end
+rotate(original)
+if not done then print(err) end
